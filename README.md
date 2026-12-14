@@ -184,19 +184,11 @@
 
 # 
 
-# 📸 9. Evidências de Execução
+# 📸 9. Evidência de Execução
 
 # 
-
-# (Dica: salve seus prints na pasta docs/images/ do repositório com os nomes abaixo para que apareçam automaticamente aqui no GitHub)
 
 # 
 
 # Grafo da Pipeline Orquestrada (for\_each\_task 100% Verde)
-
-# 
-
-# 
-
-# Comprovação de Idempotência (Segundo MERGE com 0 linhas afetadas)
 
