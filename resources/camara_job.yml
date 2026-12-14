@@ -1,0 +1,109 @@
+resources:
+  jobs:
+    pipeline_camara_despesas:
+      name: "[${bundle.target}] Pipeline Lakehouse Câmara (2023-2026)"
+      parameters:
+        - name: ano_padrao
+          default: "2026"
+
+      tasks:
+        # 1. Extração Incremental (2023 a 2026 em paralelo)
+        - task_key: extract_2023
+          notebook_task:
+            notebook_path: ../src/01_extract
+            base_parameters:
+              ano: "2023"
+
+        - task_key: extract_2024
+          notebook_task:
+            notebook_path: ../src/01_extract
+            base_parameters:
+              ano: "2024"
+
+        - task_key: extract_2025
+          notebook_task:
+            notebook_path: ../src/01_extract
+            base_parameters:
+              ano: "2025"
+
+        - task_key: extract_2026
+          notebook_task:
+            notebook_path: ../src/01_extract
+            base_parameters:
+              ano: "{{job.parameters.ano_padrao}}"
+
+        # 2. Camada Bronze Parametrizada (Auto Loader)
+        - task_key: bronze_2023
+          depends_on:
+            - task_key: extract_2023
+          notebook_task:
+            notebook_path: ../src/02_bronze
+            base_parameters:
+              ano: "2023"
+
+        - task_key: bronze_2024
+          depends_on:
+            - task_key: extract_2024
+          notebook_task:
+            notebook_path: ../src/02_bronze
+            base_parameters:
+              ano: "2024"
+
+        - task_key: bronze_2025
+          depends_on:
+            - task_key: extract_2025
+          notebook_task:
+            notebook_path: ../src/02_bronze
+            base_parameters:
+              ano: "2025"
+
+        - task_key: bronze_2026
+          depends_on:
+            - task_key: extract_2026
+          notebook_task:
+            notebook_path: ../src/02_bronze
+            base_parameters:
+              ano: "{{job.parameters.ano_padrao}}"
+
+        # 3. Camada Silver Sequencial (evita conflito de escrita simultânea na mesma tabela Delta)
+        - task_key: silver_2023
+          depends_on:
+            - task_key: bronze_2023
+          notebook_task:
+            notebook_path: ../src/03_silver
+            base_parameters:
+              ano: "2023"
+
+        - task_key: silver_2024
+          depends_on:
+            - task_key: bronze_2024
+            - task_key: silver_2023
+          notebook_task:
+            notebook_path: ../src/03_silver
+            base_parameters:
+              ano: "2024"
+
+        - task_key: silver_2025
+          depends_on:
+            - task_key: bronze_2025
+            - task_key: silver_2024
+          notebook_task:
+            notebook_path: ../src/03_silver
+            base_parameters:
+              ano: "2025"
+
+        - task_key: silver_2026
+          depends_on:
+            - task_key: bronze_2026
+            - task_key: silver_2025
+          notebook_task:
+            notebook_path: ../src/03_silver
+            base_parameters:
+              ano: "{{job.parameters.ano_padrao}}"
+
+        # 4. Camada Gold Consolidada
+        - task_key: gold_agregacoes
+          depends_on:
+            - task_key: silver_2026
+          notebook_task:
+            notebook_path: ../src/04_gold
