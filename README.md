@@ -1,194 +1,152 @@
-# 🏛️ Lakehouse Câmara dos Deputados (2023–2026) — Arquitetura Medalhão \& FinOps
+# Lakehouse Câmara dos Deputados: cota parlamentar (CEAP) 2023–2026
 
-# 
+Pipeline em arquitetura medalhão (landing → bronze → silver → gold) no Databricks, orquestrada por um Job declarado em Databricks Asset Bundle. Os dados vêm da API de Dados Abertos da Câmara dos Deputados.
 
-# 
+## 1. API e pergunta de negócio
 
-# 
+| | |
+|---|---|
+| **API** | [Dados Abertos da Câmara v2](https://dadosabertos.camara.leg.br/swagger/api.html): `GET /deputados` e `GET /deputados/{id}/despesas?ano=` |
+| **Autenticação** | Nenhuma (API pública, sem chave) |
+| **Fatia (parâmetro)** | `ano`: o Job itera sobre `["2023", "2024", "2025", "2026"]` |
+| **Pergunta de negócio** | Como o gasto da cota parlamentar se distribui entre partidos e UFs, e quais categorias concentram esse gasto ao longo do mandato? |
 
-# 
+As duas tabelas Gold respondem cada uma a uma parte da pergunta:
 
-# 
+| Tabela | Pergunta |
+|---|---|
+| `camara.gold.gastos_partido_uf` | Quanto cada partido e UF gastou por ano, e qual o ticket médio por despesa? |
+| `camara.gold.ranking_categorias_despesa` | Quais categorias concentram o gasto, mês a mês (com a posição no ranking do mês)? |
 
-# Pipeline de Engenharia de Dados ponta a ponta desenvolvida no Azure Databricks para ingestão, padronização, auditoria de qualidade e modelagem analítica das despesas da Cota para o Exercício da Atividade Parlamentar (CEAP) da 57ª Legislatura (2023–2026).
+## 2. Desenho das camadas
 
-# 
+```mermaid
+flowchart LR
+    API["API Câmara<br/>/deputados/{id}/despesas"] -->|01_extract<br/>paginação + x-total-count| L[("Volume<br/>camara.bronze.landing<br/>ano_YYYY/*.json")]
+    L -->|02_bronze<br/>Auto Loader| B["camara.bronze<br/>despesas_YYYY_raw"]
+    B -->|03_silver<br/>contrato + DQ + MERGE| S["camara.silver<br/>despesas_parlamentares"]
+    S -->|04_gold<br/>CREATE OR REPLACE| G1["camara.gold<br/>gastos_partido_uf"]
+    S --> G2["camara.gold<br/>ranking_categorias_despesa"]
+```
 
-# 📌 1. Visão Geral e Fonte de Dados
+| Camada | Notebook | O que garante | Conferência |
+|---|---|---|---|
+| Landing | [01_extract](src/01_extract.ipynb) | Um JSON por execução em `ano_<ano>/`, com o snapshot completo da fatia | `x-total-count` da API = baixado = gravado |
+| Bronze | [02_bronze](src/02_bronze.ipynb) | Um notebook para todas as fatias; pasta, checkpoint e tabela vêm do widget `ano`; histórico de todos os snapshots | linhas na landing = linhas na tabela; `_rescued_data` vazio |
+| Silver | [03_silver](src/03_silver.ipynb) | Contrato explícito, tipos, 5 regras de qualidade, `MERGE` idempotente | snapshot = Silver + removidas; 2º `MERGE` = 0 linhas |
+| Gold | [04_gold](src/04_gold.ipynb) | Duas tabelas reconstruídas a cada execução | soma e contagem iguais às da Silver |
 
-# 
+### Orquestração ([resources/camara_job.yml](resources/camara_job.yml))
 
-# • Fonte Oficial: API de Dados Abertos da Câmara dos Deputados (v2) — Endpoint /api/v2/deputados/{id}/despesas.
+- Parâmetro do Job `anos_mandato` → `for_each_task` → parâmetro da task `ano` (`{{input}}`).
+- `depends_on` em cadeia: `extract_anos → bronze_anos → silver_anos → gold_agregacoes`.
+- A extração roda no máximo 2 anos em paralelo, para não sobrecarregar a API. A Bronze roda 4 em paralelo. A Silver roda com `concurrency: 1` porque todos os anos escrevem na mesma tabela Delta.
 
-# • Autenticação: API pública (sem necessidade de API Key ou credenciais secretas).
+## 3. Decisões
 
-# • Fatia de Parametrização: ano (iterado dinamicamente sobre a lista \["2023", "2024", "2025", "2026"]).
+### Escopo
+**30 deputados em exercício, os primeiros em ordem alfabética** (`ordenarPor=nome`, lista determinística). Um ano rende cerca de 13 mil despesas, o que cabe na cota do workspace. A Câmara inteira (513 deputados) daria quase 1 milhão de linhas na legislatura. **As respostas da Gold valem para esse grupo, não para a Câmara toda.** Para ampliar, basta mudar `QTD_DEPUTADOS` no notebook de extração.
 
-# • Catálogo Unity Catalog: camara (bronze, silver, gold + Volume gerenciado camara.bronze.landing).
+### Grão
+Uma linha por despesa: um item de documento de um deputado num mês de competência.
 
-# 
+### Chave
+A API não tem um id estável para a despesa. Testei as chaves candidatas no dado de 2024 (30 deputados, 12.883 linhas):
 
-# 🏗️ 2. Arquitetura do Lakehouse e Orquestração (for\_each\_task)
+| Chave candidata | Colisões |
+|---|---|
+| `codDocumento` | 963 (vem `"0"` em toda a TELEFONIA) |
+| deputado + `codDocumento` + parcela | 935 (um documento de passagem aérea tem vários bilhetes) |
+| deputado + ano + mês + `codDocumento` + `numDocumento` + parcela + tipo + fornecedor | 335 |
+| **a anterior + valor líquido** | **1 (uma linha 100% idêntica: duplicata real)** |
 
-# 
+`id_despesa` é o SHA-256 da última combinação. A limitação: se a Câmara corrigir o valor de uma despesa, a correção entra como linha nova, e não como atualização.
 
-# O projeto segue a Arquitetura Medalhão orquestrada via Databricks Asset Bundles (DABs) com iteração dinâmica (for\_each\_task), evitando repetição de código no YAML e garantindo paralelismo controlado.
+### Versão
+`versao` = `ingestion_timestamp` do snapshot na Bronze. O `MERGE` só atualiza quando `s.versao > t.versao` **e** `s.hash_conteudo <> t.hash_conteudo`. O hash cobre os atributos fora da chave: partido, UF, data, fornecedor, valor do documento e glosa. Assim, um snapshot novo com o mesmo conteúdo não reescreve nada, e uma troca de partido ou uma glosa revisada atualiza a linha.
 
-# Mostrar código
+### Sinal dos valores
+Esta decisão saiu do dado, não de palpite:
+- `|valorLiquido| = valorDocumento − valorGlosa` em 12.866 das 12.883 linhas de 2024.
+- O `valorLiquido` vem **negativo em todas as categorias, menos PASSAGEM AÉREA**. O sinal dele é só convenção da API.
+- O `valorDocumento` só é negativo em **528 linhas, todas de PASSAGEM AÉREA**. São créditos: bilhete cancelado ou reembolsado.
 
-# Baixar SVG do diagrama
+Por isso `valor_liquido = |valorLiquido|` com o sinal do `valorDocumento`. Um `abs()` em tudo transformaria crédito em gasto: na amostra de 2024, isso daria R$ 14,57 mi em vez de R$ 13,41 mi (+8,7%).
 
-# 
+## 4. Data quality (Silver)
 
-# 💰 3. Estratégia de Otimização de Custos (FinOps / Carga Incremental)
+| Regra | Por que existe | Destino | Violações\* |
+|---|---|---|---|
+| **R1** `id_deputado`, `ano` e `mes` não nulos | Sem eles a linha não tem chave | **Job falha** | 0 |
+| **R2** `id_despesa` sem repetição | Achada 1 duplicata idêntica em 2024 | **Sai** (fica 1 cópia) | 1 |
+| **R3** `data_documento` preenchida | Linhas sem data, todas de TELEFONIA | **Fica com marca** `data_documento_estimada`; data = 1º dia da competência | 1.494 |
+| **R4** `\|valorLiquido\| = valorDocumento − valorGlosa` | Exceções raras (ex.: líquido 0 em documento de R$ 7.000) | **Fica com marca** `valor_inconsistente`; vale o valor reembolsado | 33 |
+| **R5** `data_documento` não futura | Nota de dezembro com data de janeiro seguinte é legítima; data depois de hoje não é | **Sai** | 0 |
 
-# 
+\* Soma das 4 fatias na execução de evidência. Por ano:
 
-# Para evitar reprocessamentos completos do histórico a cada execução da pipeline e reduzir consumo de computação (DBUs) e tráfego de rede:
+| Regra | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|
+| R1 | 0 | 0 | 0 | 0 |
+| R2 | 0 | 1 | 0 | 0 |
+| R3 | 324 | 550 | 444 | 176 |
+| R4 | 8 | 17 | 7 | 1 |
+| R5 | 0 | 0 | 0 | 0 |
 
-# 1\. Extração Incremental (01\_extract — Padrão Watermark): Antes de requisitar dados à API, o notebook consulta os codDocumento já persistidos na tabela Bronze correspondente ao ano. Apenas documentos inéditos são gravados na camada Landing; se não houver novidades, a tarefa encerra imediatamente sem gerar arquivos vazios.
+R1 e R5 não tiveram violações. Elas continuam no pipeline como guarda: a R1 protege a chave, e a R5 pega um erro de digitação de data que o dado atual não tem, mas que uma carga futura pode trazer.
 
-# 2\. Ingestão Incremental (02\_bronze — Auto Loader): Utiliza spark.readStream.format("cloudFiles") com checkpointLocation dedicado por ano e .trigger(availableNow=True). O Auto Loader rastreia os arquivos já ingeridos e processa exclusivamente os novos JSONs depositados no Volume.
+## 5. Evidências
 
-# 3\. Transformação Incremental (03\_silver — Filtro de Lote + MERGE): Lê apenas os registros da última data de ingestão (ingestion\_date == max(ingestion\_date)) antes de aplicar o MERGE INTO na Silver.
+**Conferências por camada** (execução de 14/12/2026, run `464577119214659`):
 
-# 
-
-# 📊 4. Perguntas de Negócio (Camada Gold)
-
-# 
-
-# As tabelas analíticas da camada Gold respondem a duas perguntas centrais de negócio e passam por auditoria financeira automática contra a camada Silver:
-
-# 
-
-# Tabela Gold	Pergunta de Negócio Respondida	Métricas Principais
-
-# camara.gold.gastos\_partido\_uf
-
-# &#x09;Qual o total gasto, o ticket médio e o volume de despesas por partido político e UF ao longo do mandato (2023–2026)?	qtd\_deputados\_ativos, qtd\_despesas, total\_valor\_bruto\_brl, total\_valor\_glosa\_brl, total\_valor\_liquido\_brl, ticket\_medio\_despesa\_brl
-
-# camara.gold.ranking\_categorias\_despesa
-
-# &#x09;Quais categorias da cota parlamentar concentram os maiores gastos por ano e mês?	qtd\_despesas, total\_valor\_liquido\_brl, media\_por\_despesa\_brl, maior\_despesa\_brl
-
-# 
-
-# 
-
-# 🛡️ 5. Contrato de Dados, Idempotência e Qualidade (Camada Silver)
-
-# 
-
-# 
-
-# Contrato da Tabela camara.silver.despesas\_parlamentares
-
-# 
-
-# • Grão: 1 registro único por despesa parlamentar (id\_despesa).
-
-# • Chave Primária Determinística (id\_despesa): Na API da Câmara, bilhetes aéreos e faturas de telefonia retornam codDocumento = 0 ou nulo. Para garantir unicidade sem perder dados válidos, foi gerada uma chave SHA-256 composta por: id\_deputado | ano | mes | cod\_documento | num\_documento | parcela | tipo\_despesa | cnpj\_cpf\_fornecedor | valor\_liquido.
-
-# • Critério de Versão \& Idempotência: O comando MERGE INTO atualiza registros apenas quando source.data\_ingestao > target.data\_ingestao. Em testes de reexecução consecutiva do mesmo lote, o MERGE registrou 0 linhas afetadas, 0 atualizadas e 0 inseridas.
-
-# 
-
-# Descobertas no Dado Real \& 3 Regras de Data Quality
-
-# 
-
-# Durante a análise exploratória dos dados reais da API, identificou-se que despesas efetivadas são retornadas com sinal negativo no campo valorLiquido (representando saída de caixa) e que parte dos bilhetes aéreos não possui dataDocumento preenchida.
-
-# 1\. Normalização de Escopo: Valores negativos em valorLiquido foram normalizados com abs() para refletir o desembolso efetivo, e datas ausentes receberam o 1º dia do mês/ano de competência (make\_date(ano, mes, 1)).
-
-# 2\. Regra 1 — Unicidade: Deduplicação por id\_despesa via Window (row\_number()) mantendo o registro de ingestão mais recente.
-
-# 3\. Regra 2 — Consistência Temporal: Descarte de registros com data\_documento nula, futura (> current\_date()) ou anterior ao início da 57ª Legislatura (< 2023-01-01).
-
-# 4\. Regra 3 — Integridade Financeira: Descarte de registros com valor\_liquido nulo, igual a zero (<= 0) ou superior ao valor bruto do documento (valor\_liquido > valor\_documento).
-
-# 
-
-# ✅ 6. Conferências e Auditoria de Dados
-
-# 
-
-# Cada etapa executa asserções automáticas (assert) que interrompem a pipeline caso haja qualquer divergência entre camadas:
-
-# • API ➡️ Landing (01\_extract): Contagem exata de registros retornados pelo JSON da API validada contra o arquivo salvo no Volume (total\_novos == total\_landing).
-
-# • Landing ➡️ Bronze (02\_bronze): Contagem total de registros nos arquivos JSON validada contra a tabela Delta correspondente (total\_landing == total\_bronze).
-
-# • Silver ➡️ Gold (04\_gold): Reconciliação financeira até os centavos entre a tabela Silver e as duas tabelas Gold:
-
-# &#x09;• Total Valor Líquido Silver: R$ 11.918.369,09
-
-# &#x09;• Total Gold 1 (gastos\_partido\_uf): R$ 11.918.369,09
-
-# &#x09;• Total Gold 2 (ranking\_categorias\_despesa): R$ 11.918.369,09
-
-# 
-
-# 📂 7. Estrutura do Repositório
-
-# 
-
-# Mostrar código
-
-# Baixar SVG do diagrama
-
-# 
-
-# 🚀 8. Como Reproduzir e Executar
-
-# 
-
-# 
-
-# Pré-requisitos
-
-# 
-
-# • Workspace Azure Databricks com Unity Catalog habilitado.
-
-# • Databricks CLI instalado e autenticado (databricks auth login).
-
-# 
-
-# Passo a Passo
-
-# 
-
-# 1\. Clone o repositório:bash
-
-# git clone https://github.com/w-alvess/lakehouse-camara.git
-
-# cd lakehouse-camara
-
-# Use o código com cuidado.
-
-# 2\. Valide e implante o Bundle no ambiente dev:bash
-
-# databricks bundle validate
-
-# databricks bundle deploy
-
-# Use o código com cuidado.
-
-# 3\. Execute o Workflow completo (extract -> bronze -> silver -> gold):bash
-
-# databricks bundle run pipeline\_camara\_despesas
-
-# Use o código com cuidado.
-
-# 
-
-# 📸 9. Evidência de Execução
-
-# 
-
-# 
-
-# Grafo da Pipeline Orquestrada (for\_each\_task 100% Verde)
-
+| Conferência | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|
+| API (`x-total-count`) = landing (snapshot da execução) | 12.238 = 12.238 | 12.883 = 12.883 | 13.270 = 13.270 | 9.934 = 9.934 |
+| landing (todos os arquivos) = Bronze | 48.952 = 48.952 | 51.532 = 51.532 | 39.810 = 39.810 | 9.934 = 9.934 |
+| snapshot Bronze → Silver | 12.238 → 12.238 | 12.883 → 12.882 (−1 duplicata) | 13.270 → 13.270 | 9.934 → 9.934 |
+| 1º `MERGE` (inseridas) | 12.238 | 12.882 | 13.270 | 9.934 |
+| **2º `MERGE` (linhas afetadas)** | **0** | **0** | **0** | **0** |
+
+A Bronze tem mais linhas que o snapshot porque guarda o histórico: cada execução anterior do Job deixou um snapshot completo na landing. A Silver lê só o snapshot mais recente de cada ano.
+
+**Gold x Silver:** Silver = R$ 50.577.920,25 em 48.324 despesas · Gold 1 = R$ 50.577.920,25 em 48.324 · Gold 2 = R$ 50.577.920,25 em 48.324.
+
+**Onde travou:** na extração. A API da Câmara se mostrou instável com 4 anos baixados em paralelo, e a conferência contra o `x-total-count` pegou cada problema:
+1. página sem o link `next`: a extração parou em 200 de 512 linhas;
+2. réplicas com totais diferentes no mesmo minuto (229 x 231);
+3. em 2026, páginas de 100 itens que voltavam sempre vazias ou incompletas, enquanto as mesmas linhas vinham certas em páginas de 50;
+4. rajadas de `504 Gateway Timeout`.
+
+A solução: calcular as páginas pelo `x-total-count`, baixar de novo o deputado com outro tamanho de página quando a conta não fecha, retry com espera crescente e extração com no máximo 2 anos em paralelo. Na execução de evidência, 9 deputados de 2026 precisaram dessa segunda tentativa.
+
+**Run do Job com todas as tasks verdes:**
+
+![Run do Job com todas as tasks verdes](docs/images/pipeline_job_verde.png)
+
+## 6. Estrutura do repositório
+
+```
+lakehouse-camara/
+├── databricks.yml            # bundle: targets dev e prod
+├── resources/
+│   └── camara_job.yml        # Job: parâmetros, for_each_task e depends_on
+├── src/
+│   ├── 01_extract.ipynb      # API → landing
+│   ├── 02_bronze.ipynb       # landing → bronze (Auto Loader)
+│   ├── 03_silver.ipynb       # bronze → silver (contrato, DQ, MERGE)
+│   └── 04_gold.ipynb         # silver → gold
+└── docs/images/
+    └── pipeline_job_verde.png
+```
+
+## 7. Como executar
+
+Pré-requisitos: workspace Databricks com Unity Catalog, catálogo `camara` criado e Databricks CLI autenticada (`databricks auth login`).
+
+```bash
+git clone https://github.com/w-alvess/lakehouse-camara.git
+cd lakehouse-camara
+databricks bundle validate
+databricks bundle deploy
+databricks bundle run pipeline_camara_despesas
+```
