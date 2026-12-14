@@ -1,0 +1,18 @@
+bundle:
+  name: lakehouse-camara
+
+include:
+  - resources/*.yml
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-7405606917543050.10.azuredatabricks.net
+
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-7405606917543050.10.azuredatabricks.net
+      root_path: /Workspace/Users/leystifler@hotmail.com{bundle.name}/${bundle.target}

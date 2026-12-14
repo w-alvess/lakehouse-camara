@@ -10,25 +10,25 @@ resources:
         # 1. Extração Incremental (2023 a 2026 em paralelo)
         - task_key: extract_2023
           notebook_task:
-            notebook_path: ../src/01_extract
+            notebook_path: ../src/01_extract.ipynb
             base_parameters:
               ano: "2023"
 
         - task_key: extract_2024
           notebook_task:
-            notebook_path: ../src/01_extract
+            notebook_path: ../src/01_extract.ipynb
             base_parameters:
               ano: "2024"
 
         - task_key: extract_2025
           notebook_task:
-            notebook_path: ../src/01_extract
+            notebook_path: ../src/01_extract.ipynb
             base_parameters:
               ano: "2025"
 
         - task_key: extract_2026
           notebook_task:
-            notebook_path: ../src/01_extract
+            notebook_path: ../src/01_extract.ipynb
             base_parameters:
               ano: "{{job.parameters.ano_padrao}}"
 
@@ -37,7 +37,7 @@ resources:
           depends_on:
             - task_key: extract_2023
           notebook_task:
-            notebook_path: ../src/02_bronze
+            notebook_path: ../src/02_bronze.ipynb
             base_parameters:
               ano: "2023"
 
@@ -45,7 +45,7 @@ resources:
           depends_on:
             - task_key: extract_2024
           notebook_task:
-            notebook_path: ../src/02_bronze
+            notebook_path: ../src/02_bronze.ipynb
             base_parameters:
               ano: "2024"
 
@@ -53,7 +53,7 @@ resources:
           depends_on:
             - task_key: extract_2025
           notebook_task:
-            notebook_path: ../src/02_bronze
+            notebook_path: ../src/02_bronze.ipynb
             base_parameters:
               ano: "2025"
 
@@ -61,7 +61,7 @@ resources:
           depends_on:
             - task_key: extract_2026
           notebook_task:
-            notebook_path: ../src/02_bronze
+            notebook_path: ../src/02_bronze.ipynb
             base_parameters:
               ano: "{{job.parameters.ano_padrao}}"
 
@@ -70,7 +70,7 @@ resources:
           depends_on:
             - task_key: bronze_2023
           notebook_task:
-            notebook_path: ../src/03_silver
+            notebook_path: ../src/03_silver.ipynb
             base_parameters:
               ano: "2023"
 
@@ -79,7 +79,7 @@ resources:
             - task_key: bronze_2024
             - task_key: silver_2023
           notebook_task:
-            notebook_path: ../src/03_silver
+            notebook_path: ../src/03_silver.ipynb
             base_parameters:
               ano: "2024"
 
@@ -88,7 +88,7 @@ resources:
             - task_key: bronze_2025
             - task_key: silver_2024
           notebook_task:
-            notebook_path: ../src/03_silver
+            notebook_path: ../src/03_silver.ipynb
             base_parameters:
               ano: "2025"
 
@@ -97,7 +97,7 @@ resources:
             - task_key: bronze_2026
             - task_key: silver_2025
           notebook_task:
-            notebook_path: ../src/03_silver
+            notebook_path: ../src/03_silver.ipynb
             base_parameters:
               ano: "{{job.parameters.ano_padrao}}"
 
@@ -106,4 +106,4 @@ resources:
           depends_on:
             - task_key: silver_2026
           notebook_task:
-            notebook_path: ../src/04_gold
+            notebook_path: ../src/04_gold.ipynb
