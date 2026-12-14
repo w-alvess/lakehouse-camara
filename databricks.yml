@@ -15,4 +15,4 @@ targets:
     mode: production
     workspace:
       host: https://adb-7405606917543050.10.azuredatabricks.net
-      root_path: /Workspace/Users/leystifler@hotmail.com{bundle.name}/${bundle.target}
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

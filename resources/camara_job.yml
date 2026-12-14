@@ -7,11 +7,11 @@ resources:
           default: '["2023", "2024", "2025", "2026"]'
 
       tasks:
-        # 1. Extração Incremental (itera sobre os anos em paralelo)
+        # 1. Extração (snapshot completo por ano). concurrency: 2 para não sobrecarregar a API da Câmara (504 em rajadas)
         - task_key: extract_anos
           for_each_task:
             inputs: "{{job.parameters.anos_mandato}}"
-            concurrency: 4
+            concurrency: 2
             task:
               task_key: extract_iteracao
               notebook_task:
