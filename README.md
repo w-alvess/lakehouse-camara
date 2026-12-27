@@ -32,7 +32,7 @@ flowchart LR
 | Camada | Notebook | O que garante | Conferência |
 |---|---|---|---|
 | Landing | [01_extract](src/01_extract.ipynb) | Um JSON por execução em `ano_<ano>/`, com o snapshot completo da fatia | `x-total-count` da API = baixado = gravado |
-| Bronze | [02_bronze](src/02_bronze.ipynb) | Um notebook para todas as fatias; pasta, checkpoint e tabela vêm do widget `ano`; histórico de todos os snapshots | linhas na landing = linhas na tabela; `_rescued_data` vazio |
+| Bronze | [02_bronze](src/02_bronze.ipynb) | Um notebook para todas as fatias; pasta, checkpoint e tabela vêm do widget `ano`; histórico de todos os snapshots | todo arquivo da landing está na tabela; linhas do último snapshot iguais; `_rescued_data` vazio |
 | Silver | [03_silver](src/03_silver.ipynb) | Contrato explícito, tipos, 5 regras de qualidade, `MERGE` idempotente | snapshot = Silver + removidas; 2º `MERGE` = 0 linhas |
 | Gold | [04_gold](src/04_gold.ipynb) | Duas tabelas reconstruídas a cada execução | soma e contagem iguais às da Silver |
 
@@ -73,6 +73,11 @@ Esta decisão saiu do dado, não de palpite:
 
 Por isso `valor_liquido = |valorLiquido|` com o sinal do `valorDocumento`. Um `abs()` em tudo transformaria crédito em gasto: na amostra de 2024, isso daria R$ 14,57 mi em vez de R$ 13,41 mi (+8,7%).
 
+### Custo
+A Bronze acumula o histórico, mas nenhuma etapa reprocessa esse histórico:
+- **Bronze:** o Auto Loader lê só os arquivos novos, e a conferência relê só o JSON do snapshot mais recente.
+- **Silver:** filtra a última ingestão (`ingestion_timestamp`) antes de transformar. O Delta usa as estatísticas da coluna para pular os snapshots antigos.
+
 ## 4. Data quality (Silver)
 
 | Regra | Por que existe | Destino | Violações\* |
@@ -97,6 +102,8 @@ R1 e R5 não tiveram violações. Elas continuam no pipeline como guarda: a R1 p
 
 ## 5. Evidências
 
+> **Projeto de estudo.** Os números e o print abaixo são da execução de 14/12/2026, num workspace Azure Databricks do período gratuito, já encerrado. Depois dela, fiz ajustes a partir do feedback da avaliação: criação do catálogo no código, filtro da Silver pela última ingestão, conferência da Bronze sem reler o histórico e host fora do `databricks.yml`. O bundle passou no `databricks bundle validate`, mas o Job ainda não foi executado com esses ajustes.
+
 **Conferências por camada** (execução de 14/12/2026, run `464577119214659`):
 
 | Conferência | 2023 | 2024 | 2025 | 2026 |
@@ -106,6 +113,8 @@ R1 e R5 não tiveram violações. Elas continuam no pipeline como guarda: a R1 p
 | snapshot Bronze → Silver | 12.238 → 12.238 | 12.883 → 12.882 (−1 duplicata) | 13.270 → 13.270 | 9.934 → 9.934 |
 | 1º `MERGE` (inseridas) | 12.238 | 12.882 | 13.270 | 9.934 |
 | **2º `MERGE` (linhas afetadas)** | **0** | **0** | **0** | **0** |
+
+A segunda linha é da conferência anterior da Bronze, que relia a landing inteira. A atual compara as linhas só do snapshot mais recente e checa se todos os arquivos da landing estão na tabela.
 
 A Bronze tem mais linhas que o snapshot porque guarda o histórico: cada execução anterior do Job deixou um snapshot completo na landing. A Silver lê só o snapshot mais recente de cada ano.
 
@@ -141,11 +150,12 @@ lakehouse-camara/
 
 ## 7. Como executar
 
-Pré-requisitos: workspace Databricks com Unity Catalog, catálogo `camara` criado e Databricks CLI autenticada (`databricks auth login`).
+Pré-requisitos: workspace Databricks com Unity Catalog, permissão para criar catálogo (ou o catálogo `camara` já criado) e Databricks CLI autenticada. O host do workspace vem do perfil da CLI, não do `databricks.yml`. O notebook de extração cria o catálogo, os schemas e o volume se não existirem; se o metastore não tiver storage padrão, crie o catálogo antes ou acrescente `MANAGED LOCATION`.
 
 ```bash
 git clone https://github.com/w-alvess/lakehouse-camara.git
 cd lakehouse-camara
+databricks auth login --host https://<seu-workspace>
 databricks bundle validate
 databricks bundle deploy
 databricks bundle run pipeline_camara_despesas
